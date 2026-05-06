@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+
+description="IPTV multicast kiosk client"
+command="/usr/bin/python3"
+command_args="/usr/local/bin/iptv_client.py"
+command_background="yes"
+pidfile="/run/iptv-client.pid"
+output_log="/var/log/iptv-client.log"
+error_log="/var/log/iptv-client.log"
+
+depend() {
+    need net iptv-modloop
+    after localmount
+}
+
+start_pre() {
+    export LIBVA_DRIVER_NAME=radeonsi
+
+    # GX-212JC (Kabini/CIK) — amdgpu needs cik_support=1 at kernel cmdline;
+    # if that didn't take, fall back to the older radeon driver.
+    modprobe amdgpu 2>/dev/null || modprobe radeon 2>/dev/null || true
+
+    # Load ALSA HD-Audio (covers AMD HDMI audio and most AC97/HDA codecs)
+    modprobe snd_hda_intel 2>/dev/null || true
+    modprobe snd_hda_codec_hdmi 2>/dev/null || true
+
+    # Wait up to 10 s for a DRM device to appear
+    local i=0
+    while [ $i -lt 10 ] && [ ! -e /dev/dri/card0 ]; do
+        sleep 1; i=$((i+1))
+    done
+
+    chmod 660 /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true
+    chgrp video /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true
+}

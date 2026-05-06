@@ -1,0 +1,31 @@
+#!ipxe
+# IPTV thin-client boot script
+
+set SERVER http://10.69.70.137:8766
+set base   ${SERVER}/alpine
+set apkovl ${SERVER}/iptv-client.apkovl.tar.gz
+
+echo
+echo ==========================================
+echo   IPTV Thin Client -- booting Alpine Linux
+echo ==========================================
+echo Client MAC : ${net0/mac}
+echo Platform   : ${platform}
+echo
+echo Fetching kernel...
+
+kernel ${base}/vmlinuz-lts \
+    modules=loop,squashfs,sd-mod,usb-storage \
+    alpine_repo=http://dl-cdn.alpinelinux.org/alpine/v3.21/main \
+    modloop=${base}/modloop-lts \
+    modloop-sign-skip \
+    apkovl=${apkovl} \
+    ip=dhcp \
+    amdgpu.cik_support=1 \
+    console=tty1
+
+echo Fetching initrd...
+initrd ${base}/initramfs-lts
+
+echo Booting...
+boot || shell
