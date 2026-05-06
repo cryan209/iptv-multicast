@@ -57,6 +57,9 @@ echo
 mkdir -p "$STAGING/etc"
 echo "$CLIENT_HOSTNAME" > "$STAGING/etc/hostname"
 
+# ── /etc/iptv-server — fallback base URL if multicast beacon is blocked ───────
+echo "http://${SERVER_IP}:8765" > "$STAGING/etc/iptv-server"
+
 # ── /etc/hosts ───────────────────────────────────────────────────────────────
 cat > "$STAGING/etc/hosts" <<EOF
 127.0.0.1  localhost
@@ -82,18 +85,10 @@ alpine-base
 mpv
 python3
 alsa-utils
-alsa-lib
 mesa-va-gallium
-libva-utils
 mesa-dri-gallium
-xf86-video-amdgpu
-xorg-server
-xf86-input-evdev
-openbox
 EOF
-# Note: mpv uses VAAPI via mesa-va-gallium for AMD hardware decode (no Xorg needed
-# for DRM/KMS direct rendering, but Xorg is kept for compatibility with older thin
-# clients that don't support atomic modesetting out of the box)
+# No Xorg — mpv runs in DRM/KMS mode (--vo=drm) directly on the framebuffer.
 
 # ── /etc/apk/repositories ────────────────────────────────────────────────────
 cat > "$STAGING/etc/apk/repositories" <<EOF
@@ -103,9 +98,10 @@ EOF
 
 # ── /etc/inittab — auto-login on TTY1, normal prompts on TTY2-6 ──────────────
 cat > "$STAGING/etc/inittab" <<EOF
-# IPTV kiosk — iptv-client service handles the display via OpenRC
-# tty1 is behind mpv; use Alt+F2 for a shell
-tty1::respawn:/bin/sh
+# IPTV kiosk
+# tty1 runs the client directly so mpv has a VT context for DRM master.
+# Use Alt+F2 for a shell.
+tty1::respawn:/usr/bin/python3 /usr/local/bin/iptv_client.py
 tty2::respawn:/sbin/getty -L 0 tty2 linux
 tty3::respawn:/sbin/getty -L 0 tty3 linux
 ::sysinit:/sbin/openrc sysinit
@@ -145,9 +141,10 @@ cp "$SCRIPT_DIR/overlay/etc/init.d/iptv-client" "$STAGING/etc/init.d/iptv-client
 chmod +x "$STAGING/etc/init.d/iptv-client"
 
 # ── Enable services ───────────────────────────────────────────────────────────
+# iptv-modloop runs via OpenRC; iptv-client is launched from inittab on TTY1
+# so mpv gets a proper VT context for DRM master.
 mkdir -p "$STAGING/etc/runlevels/default"
 ln -sf "/etc/init.d/iptv-modloop" "$STAGING/etc/runlevels/default/iptv-modloop"
-ln -sf "/etc/init.d/iptv-client"  "$STAGING/etc/runlevels/default/iptv-client"
 
 # ── Install our Python client + Lua (pre-staged; apk will add mpv/python3) ───
 mkdir -p "$STAGING/usr/local/bin"

@@ -300,10 +300,11 @@ def _has_alsa() -> bool:
 
 def launch_mpv(url: str, ipc_socket: str, lua_path: str,
                channels_path: str, volume: int = 80) -> subprocess.Popen:
+    drm_mode = not _has_display()
+
     cmd = [
         "mpv",
         "--fullscreen",
-        "--no-terminal",
         "--no-config",
         f"--input-ipc-server={ipc_socket}",
         f"--script={lua_path}",
@@ -314,18 +315,31 @@ def launch_mpv(url: str, ipc_socket: str, lua_path: str,
         "--demuxer-max-bytes=64MiB",
         "--really-quiet",
         "--idle=yes",
+        "--hwdec=vaapi",
+        "--hwdec-codecs=all",
     ]
-    if not _has_display():
+
+    env = os.environ.copy()
+
+    if drm_mode:
         connector = _drm_connector()
         cmd += ["--vo=drm", f"--drm-connector={connector}"]
+        # In DRM mode, keep terminal access so mpv can handle VT keyboard events.
+        # --no-terminal would suppress the VT ioctl layer that delivers key input.
+        env["LIBVA_DRIVER_NAME"] = "radeonsi"
+        env["LIBVA_DRI_DEVICE"] = "/dev/dri/renderD128"
+    else:
+        cmd += ["--no-terminal"]
+
     if _has_alsa():
         # hw:0,0 bypasses dmix (software mixer) which fails on headless systems
         cmd += ["--ao=alsa", "--alsa-device=hw:0,0"]
     else:
         print("  No ALSA device found, using null audio output")
         cmd += ["--ao=null"]
+
     cmd.append(url)
-    return subprocess.Popen(cmd)
+    return subprocess.Popen(cmd, env=env)
 
 
 def mpv_ipc(ipc_socket: str, *cmd_args):
@@ -369,6 +383,40 @@ def _start_poke_listener(reload_event: threading.Event):
 # Main loop
 # ---------------------------------------------------------------------------
 
+def _wait_for_boot(timeout: int = 120):
+    """Block until kernel modules and network are available.
+
+    iptv_client.py is started from inittab on TTY1 before OpenRC finishes,
+    so we spin here until iptv-modloop has mounted /lib/modules and at least
+    one non-loopback interface has an IPv4 address.
+    """
+    import glob
+    kver = os.uname().release
+    deadline = time.monotonic() + timeout
+    dots = 0
+    while time.monotonic() < deadline:
+        modules_ok = os.path.isdir(f"/lib/modules/{kver}")
+        # Any interface with an assigned address (skip lo)
+        net_ok = any(
+            p.name != "lo" and (p / "operstate").exists()
+            and (p / "operstate").read_text().strip() == "up"
+            for p in Path("/sys/class/net").iterdir()
+        )
+        if modules_ok and net_ok:
+            print()
+            return
+        if dots % 5 == 0:
+            status = []
+            if not modules_ok:
+                status.append("modloop")
+            if not net_ok:
+                status.append("net")
+            print(f"\rWaiting for: {', '.join(status)}{'.' * (dots % 4 + 1)}   ", end="", flush=True)
+        dots += 1
+        time.sleep(1)
+    print("\nBoot wait timed out — continuing anyway")
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="IPTV multicast thin-client")
@@ -380,6 +428,8 @@ def main():
     ap.add_argument("--config-url", default="", help="Direct client config URL (bypass discovery)")
     ap.add_argument("--volume", type=int, default=-1, help="Override volume 0-100")
     args = ap.parse_args()
+
+    _wait_for_boot()
 
     mac = args.mac or get_mac()
     print(f"Client MAC: {mac}")
@@ -408,18 +458,33 @@ def main():
     m3u_url     = args.m3u
     config_url  = args.config_url
 
+    # Fallback server URL written into the apkovl at build time.
+    # Used when multicast beacon can't get through (e.g. IGMP snooping).
+    _fallback_base = ""
+    _server_file = Path("/etc/iptv-server")
+    if _server_file.exists():
+        _fallback_base = _server_file.read_text().strip()
+
     while True:
         # ── Discover server ──────────────────────────────────────────────
         if not args.no_discover and not m3u_url:
+            _beacon_misses = 0
             while beacon is None:
                 beacon = listen_for_beacon()
                 if beacon is None:
+                    _beacon_misses += 1
+                    if _fallback_base and _beacon_misses >= 2:
+                        print(f"Beacon timeout x{_beacon_misses}, falling back to {_fallback_base}")
+                        m3u_url    = f"{_fallback_base}/client.m3u"
+                        config_url = f"{_fallback_base}/clients/{mac}.json"
+                        break
                     print("No beacon, retrying in 15 s…")
                     time.sleep(15)
-            m3u_url    = beacon.get("m3u_url", "")
-            if not config_url:
-                tmpl = beacon.get("config_url", "")
-                config_url = tmpl.replace("{mac}", mac)
+            if beacon is not None:
+                m3u_url = beacon.get("m3u_url", "")
+                if not config_url:
+                    tmpl = beacon.get("config_url", "")
+                    config_url = tmpl.replace("{mac}", mac)
 
         if not m3u_url:
             sys.exit("No M3U URL available. Pass --m3u or run the server beacon.")
