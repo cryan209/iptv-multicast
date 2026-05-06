@@ -1624,6 +1624,15 @@ SAP_PORT    = 9875
 SAP_TTL     = 255
 SAP_INTERVAL = 30   # seconds between re-announcements
 
+# Client discovery beacon (custom multicast group)
+BEACON_ADDR     = "239.255.43.21"
+BEACON_PORT     = 4321
+BEACON_TTL      = 4
+BEACON_INTERVAL = 30   # seconds between beacon transmissions
+
+# HTTP file server
+SERVE_PORT = 8765
+
 
 def _local_ip() -> str:
     """Best-guess local IP by probing a UDP route (no packet sent)."""
@@ -1752,6 +1761,229 @@ WantedBy=multi-user.target
 
 
 # ---------------------------------------------------------------------------
+# Client discovery beacon
+# ---------------------------------------------------------------------------
+
+def run_beacon(config_path: str, output_dir: str, port: int = SERVE_PORT,
+               interval: int = BEACON_INTERVAL):
+    """Multicast a JSON discovery beacon so clients can find the server."""
+    import platform
+    cfg_path = Path(config_path)
+    if not cfg_path.exists():
+        sys.exit(f"Config not found: {config_path}. Run 'generate' first.")
+
+    origin_ip = _local_ip()
+    base_url   = f"http://{origin_ip}:{port}"
+    server_name = platform.node() or "iptv-server"
+
+    payload = json.dumps({
+        "type":        "iptv-multicast",
+        "version":     1,
+        "server_name": server_name,
+        "base_url":    base_url,
+        "m3u_url":     f"{base_url}/client.m3u",
+        "config_url":  f"{base_url}/clients/{{mac}}.json",
+        "xmltv_url":   f"{base_url}/epg.xml",
+    }).encode()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, BEACON_TTL)
+
+    print(f"Beacon  {origin_ip} → {BEACON_ADDR}:{BEACON_PORT}  every {interval}s")
+    print(f"  base_url : {base_url}")
+    print(f"  m3u_url  : {base_url}/client.m3u")
+    print(f"  configs  : {base_url}/clients/<mac>.json")
+    print("Press Ctrl-C to stop.\n")
+
+    running = True
+    def _stop(sig, frame):
+        nonlocal running
+        running = False
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT,  _stop)
+
+    try:
+        while running:
+            try:
+                sock.sendto(payload, (BEACON_ADDR, BEACON_PORT))
+            except OSError as e:
+                print(f"  warn: {e}", file=sys.stderr)
+            for _ in range(interval * 10):
+                if not running:
+                    break
+                time.sleep(0.1)
+    finally:
+        sock.close()
+        print("Beacon stopped.")
+
+
+BEACON_SERVICE = """\
+[Unit]
+Description=IPTV Client Discovery Beacon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=10
+ExecStart=/usr/bin/python3 {script_path} beacon -c {config_path} -o {output_dir}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP file server (serves output_dir to clients)
+# ---------------------------------------------------------------------------
+
+def run_serve(output_dir: str, port: int = SERVE_PORT):
+    """Serve the output directory over HTTP for client consumption."""
+    import http.server
+    out = Path(output_dir).resolve()
+    if not out.exists():
+        sys.exit(f"Output directory not found: {output_dir}. Run 'generate' first.")
+
+    class _Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(out), **kw)
+        def log_message(self, fmt, *args):
+            print(f"  {self.address_string()} {fmt % args}")
+
+    origin_ip = _local_ip()
+    print(f"Serving {out}")
+    print(f"  http://{origin_ip}:{port}/client.m3u")
+    print(f"  http://{origin_ip}:{port}/clients/<mac>.json")
+    print("Press Ctrl-C to stop.\n")
+
+    with http.server.ThreadingHTTPServer(("", port), _Handler) as httpd:
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nServer stopped.")
+
+
+SERVE_SERVICE = """\
+[Unit]
+Description=IPTV HTTP File Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=10
+ExecStart=/usr/bin/python3 {script_path} serve -o {output_dir} --port {port}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+# ---------------------------------------------------------------------------
+# Per-client config management (keyed by MAC address)
+# ---------------------------------------------------------------------------
+
+def _client_config_dir(output_dir: str) -> Path:
+    d = Path(output_dir) / "clients"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _normalise_mac(mac: str) -> str:
+    """Normalise MAC to lower-case colon-separated form."""
+    digits = re.sub(r"[^0-9a-fA-F]", "", mac)
+    if len(digits) != 12:
+        sys.exit(f"Invalid MAC address: {mac!r}")
+    return ":".join(digits[i:i+2].lower() for i in range(0, 12, 2))
+
+
+def run_client_config(subcommand: str, output_dir: str, mac: str = "",
+                      name: str = "", start_channel: str = "",
+                      volume: int = -1, push: bool = False):
+    client_dir = _client_config_dir(output_dir)
+
+    if subcommand == "list":
+        files = sorted(client_dir.glob("*.json"))
+        if not files:
+            print("No client configs found.")
+            return
+        print(f"\n{'MAC':<20} {'Name':<25} {'Start channel':<30} {'Vol'}")
+        print("-" * 80)
+        for f in files:
+            try:
+                c = json.loads(f.read_text())
+                vol = str(c.get("volume", "-"))
+                print(f"  {c.get('mac','?'):<18} {c.get('name','-'):<25} "
+                      f"{c.get('start_channel','-'):<30} {vol}")
+            except Exception:
+                print(f"  {f.name}  (unreadable)")
+        print()
+        return
+
+    if not mac:
+        sys.exit("--mac is required for get/set/push")
+    mac = _normalise_mac(mac)
+    cfg_file = client_dir / f"{mac.replace(':','')}.json"
+
+    if subcommand == "get":
+        if not cfg_file.exists():
+            print(f"No config for {mac}")
+            return
+        print(json.dumps(json.loads(cfg_file.read_text()), indent=2))
+        return
+
+    if subcommand == "set":
+        cfg = {}
+        if cfg_file.exists():
+            cfg = json.loads(cfg_file.read_text())
+        cfg["mac"] = mac
+        if name:
+            cfg["name"] = name
+        if start_channel:
+            cfg["start_channel"] = start_channel
+        if volume >= 0:
+            cfg["volume"] = volume
+        cfg["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cfg_file.write_text(json.dumps(cfg, indent=2))
+        print(f"{GREEN}Saved{RESET} {cfg_file}")
+
+        if push:
+            _push_client_reload(cfg, output_dir)
+        return
+
+    if subcommand == "push":
+        if not cfg_file.exists():
+            sys.exit(f"No config for {mac} — run 'set' first")
+        cfg = json.loads(cfg_file.read_text())
+        _push_client_reload(cfg, output_dir)
+        return
+
+    sys.exit(f"Unknown client-config subcommand: {subcommand!r}")
+
+
+def _push_client_reload(cfg: dict, output_dir: str):
+    """Send a UDP 'reload' poke to a specific client if its IP is known."""
+    client_ip = cfg.get("last_ip")
+    mac = cfg.get("mac", "?")
+    if not client_ip:
+        print(f"  {YELLOW}No IP recorded for {mac} — client will pick up changes at next poll.{RESET}")
+        return
+    poke = json.dumps({"type": "iptv-reload"}).encode()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(poke, (client_ip, BEACON_PORT + 1))
+        print(f"  {GREEN}Sent reload poke to {mac} ({client_ip}){RESET}")
+    except OSError as e:
+        print(f"  {YELLOW}Could not poke {mac} ({client_ip}): {e}{RESET}")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1813,6 +2045,35 @@ def main():
     eit_p.add_argument("--eit-dir", default=EIT_DIR_DEFAULT,
                        help=f"Directory to write EIT XML files (default: {EIT_DIR_DEFAULT})")
 
+    # beacon
+    bea = sub.add_parser("beacon", help="Multicast discovery beacon so thin clients auto-find the server")
+    bea.add_argument("-c", "--config", default="multicast_config.json")
+    bea.add_argument("-o", "--output", default="./multicast_output",
+                     help="Output directory (must match 'generate' output dir)")
+    bea.add_argument("--port", type=int, default=SERVE_PORT,
+                     help=f"HTTP serve port advertised in beacon (default: {SERVE_PORT})")
+    bea.add_argument("--interval", type=int, default=BEACON_INTERVAL,
+                     help=f"Seconds between beacons (default: {BEACON_INTERVAL})")
+
+    # serve
+    srv = sub.add_parser("serve", help="Serve output directory over HTTP for thin clients")
+    srv.add_argument("-o", "--output", default="./multicast_output")
+    srv.add_argument("--port", type=int, default=SERVE_PORT,
+                     help=f"Port to listen on (default: {SERVE_PORT})")
+
+    # client-config
+    ccp = sub.add_parser("client-config", help="Manage per-client configuration (keyed by MAC address)")
+    ccp.add_argument("subcommand", choices=["list", "get", "set", "push"],
+                     help="list all clients | get/set/push config for a specific MAC")
+    ccp.add_argument("-o", "--output", default="./multicast_output")
+    ccp.add_argument("--mac", default="", help="Client MAC address (required for get/set/push)")
+    ccp.add_argument("--name", default="", help="Friendly name for this client")
+    ccp.add_argument("--start-channel", default="", dest="start_channel",
+                     help="Channel name to tune on startup")
+    ccp.add_argument("--volume", type=int, default=-1, help="Default volume 0-100")
+    ccp.add_argument("--push", action="store_true",
+                     help="After set, immediately poke client to reload (requires last_ip in config)")
+
     args = parser.parse_args()
 
     if args.command == "select":
@@ -1838,6 +2099,17 @@ def main():
         run_refresh(args.config, services_dir=args.services_dir, dry_run=args.dry_run)
     elif args.command == "eit":
         run_eit(args.config, eit_dir=args.eit_dir)
+    elif args.command == "beacon":
+        run_beacon(args.config, args.output, port=args.port, interval=args.interval)
+    elif args.command == "serve":
+        run_serve(args.output, port=args.port)
+    elif args.command == "client-config":
+        run_client_config(
+            args.subcommand, args.output,
+            mac=args.mac, name=args.name,
+            start_channel=args.start_channel,
+            volume=args.volume, push=args.push,
+        )
 
 
 if __name__ == "__main__":
