@@ -1,0 +1,40 @@
+#!/sbin/openrc-run
+
+description="Fetch and mount kernel modloop (modules squashfs)"
+MODLOOP_URL="http://10.69.70.137:8766/alpine/modloop-lts"
+MODLOOP_FILE="/tmp/modloop-lts"
+
+depend() {
+    need net
+}
+
+start() {
+    local kver
+    kver="$(uname -r)"
+
+    if [ -d "/lib/modules/${kver}" ]; then
+        einfo "modloop already mounted for ${kver}"
+        return 0
+    fi
+
+    ebegin "Downloading kernel modloop (this takes ~30 s on LAN)"
+    wget -q -O "${MODLOOP_FILE}" "${MODLOOP_URL}"
+    eend $? "Failed to download modloop from ${MODLOOP_URL}" || return 1
+
+    ebegin "Mounting modloop"
+    mkdir -p /run/modloop /lib/modules /lib/firmware
+    mount -o loop,ro "${MODLOOP_FILE}" /run/modloop
+    eend $? "Failed to mount modloop squashfs" || return 1
+    # squashfs layout: modules/<kver>/... and modules/firmware/...
+    mount --bind /run/modloop/modules /lib/modules
+    eend $? "Failed to bind-mount modules" || return 1
+    mount --bind /run/modloop/modules/firmware /lib/firmware
+    eend $? "Failed to bind-mount firmware" || return 1
+
+    einfo "Loaded modules for kernel ${kver}"
+}
+
+stop() {
+    # Leave mounted — umounting would pull the rug from under loaded modules
+    return 0
+}
